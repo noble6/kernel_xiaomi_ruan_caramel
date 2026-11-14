@@ -43,12 +43,18 @@
 #include "conditional.h"
 
 #ifdef CONFIG_KSU_SUSFS
-extern struct selinux_state fake_state;
 extern struct page *fake_status;
 extern struct static_key_false fake_status_initialize_key;
 extern bool ksu_selinux_hide_running __read_mostly;
 extern bool ksu_selinux_hide_enabled __read_mostly;
 extern void initialize_fake_status(void);
+extern int susfs_security_context_str_to_sid(struct selinux_state *state,
+				const char *scontext, u32 *sid, gfp_t gfp);
+extern void susfs_security_compute_av_user(struct selinux_state *state,
+			      u32 ssid,
+			      u32 tsid,
+			      u16 tclass,
+			      struct av_decision *avd);
 #endif // #ifdef CONFIG_KSU_SUSFS
 
 enum sel_inos {
@@ -233,36 +239,29 @@ static int sel_open_handle_status(struct inode *inode, struct file *filp)
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
 	struct page    *status = selinux_kernel_status_page(fsi->state);
 
-	if (!status)
-		return -ENOMEM;
-
-	filp->private_data = status;
-
-	return 0;
-}
-
 #ifdef CONFIG_KSU_SUSFS
-static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
-{
-	void *data;
-	int ret;
-
-	if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
-		mutex_lock(&selinux_state.status_lock);
-		data = fake_status;
-		mutex_unlock(&selinux_state.status_lock);
+	if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
+		void *data = fake_status;
 		if (data) {
 			filp->private_data = data;
 			return 0;
 		}
 	}
-
-	ret = sel_open_handle_status(inode, filp);
-	if (static_branch_unlikely(&fake_status_initialize_key) && !ret && !fake_status)
-		initialize_fake_status();
-	return ret;
-}
 #endif // #ifdef CONFIG_KSU_SUSFS
+
+	if (!status)
+		return -ENOMEM;
+
+	filp->private_data = status;
+
+#ifdef CONFIG_KSU_SUSFS
+	if (static_branch_unlikely(&fake_status_initialize_key)) {
+		if (!fake_status)
+			initialize_fake_status();
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS
+	return 0;
+}
 
 static ssize_t sel_read_handle_status(struct file *filp, char __user *buf,
 				      size_t count, loff_t *ppos)
@@ -299,11 +298,7 @@ static int sel_mmap_handle_status(struct file *filp,
 }
 
 static const struct file_operations sel_handle_status_ops = {
-#ifdef CONFIG_KSU_SUSFS
-	.open		= my_sel_open_handle_status,
-#else
 	.open		= sel_open_handle_status,
-#endif // #ifdef CONFIG_KSU_SUSFS
 	.read		= sel_read_handle_status,
 	.mmap		= sel_mmap_handle_status,
 	.llseek		= generic_file_llseek,
@@ -747,15 +742,16 @@ out:
 }
 
 #ifdef CONFIG_KSU_SUSFS
-static ssize_t my_write_context(struct file *file, char *buf, size_t size)
+extern int susfs_security_context_to_sid(struct selinux_state *state,
+			    const char *scontext, u32 scontext_len, u32 *sid,
+			    gfp_t gfp);
+static ssize_t susfs_sel_write_context(struct file *file, char *buf, size_t size)
 {
+	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
+	struct selinux_state *state = fsi->state;
 	char *canon = NULL;
 	u32 sid, len;
 	ssize_t length;
-
-	// apply to all app uids
-	if (likely(current_uid().val < 10000 || !ksu_selinux_hide_running))
-		return sel_write_context(file, buf, size);
 
 	length = avc_has_perm(&selinux_state,
 			      current_sid(), SECINITSID_SECURITY,
@@ -763,11 +759,11 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 	if (length)
 		goto out;
 
-	length = security_context_to_sid(&fake_state, buf, size, &sid, GFP_KERNEL);
+	length = susfs_security_context_to_sid(state, buf, size, &sid, GFP_KERNEL);
 	if (length)
 		goto out;
 
-	length = security_sid_to_context(&fake_state, sid, &canon, &len);
+	length = security_sid_to_context(state, sid, &canon, &len);
 	if (length)
 		goto out;
 
@@ -783,6 +779,12 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 out:
 	kfree(canon);
 	return length;
+}
+
+static ssize_t handle_sel_write_context(struct file *file, char *buf, size_t size) {
+	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running)))
+		return susfs_sel_write_context(file, buf, size);
+	return sel_write_context(file, buf, size);
 }
 #endif // #ifdef CONFIG_KSU_SUSFS
 
@@ -931,18 +933,17 @@ static const struct file_operations sel_transition_ops = {
  * Remaining nodes use transaction based IO methods like nfsd/nfsctl.c
  */
 static ssize_t sel_write_access(struct file *file, char *buf, size_t size);
+#ifdef CONFIG_KSU_SUSFS
+static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size);
+#endif // #ifdef CONFIG_KSU_SUSFS
 static ssize_t sel_write_create(struct file *file, char *buf, size_t size);
 static ssize_t sel_write_relabel(struct file *file, char *buf, size_t size);
 static ssize_t sel_write_user(struct file *file, char *buf, size_t size);
 static ssize_t sel_write_member(struct file *file, char *buf, size_t size);
-#ifdef CONFIG_KSU_SUSFS
-static ssize_t my_write_access(struct file *file, char *buf, size_t size);
-static ssize_t my_write_context(struct file *file, char *buf, size_t size);
-#endif // #ifdef CONFIG_KSU_SUSFS
 
 static ssize_t (*const write_op[])(struct file *, char *, size_t) = {
 #ifdef CONFIG_KSU_SUSFS
-	[SEL_ACCESS] = my_write_access,
+	[SEL_ACCESS] = handle_sel_write_access,
 #else
 	[SEL_ACCESS] = sel_write_access,
 #endif // #ifdef CONFIG_KSU_SUSFS
@@ -951,7 +952,7 @@ static ssize_t (*const write_op[])(struct file *, char *, size_t) = {
 	[SEL_USER] = sel_write_user,
 	[SEL_MEMBER] = sel_write_member,
 #ifdef CONFIG_KSU_SUSFS
-	[SEL_CONTEXT] = my_write_context,
+	[SEL_CONTEXT] = handle_sel_write_context,
 #else
 	[SEL_CONTEXT] = sel_write_context,
 #endif // #ifdef CONFIG_KSU_SUSFS
@@ -1043,17 +1044,15 @@ out:
 }
 
 #ifdef CONFIG_KSU_SUSFS
-static ssize_t my_write_access(struct file *file, char *buf, size_t size)
+static ssize_t susfs_sel_write_access(struct file *file, char *buf, size_t size)
 {
+	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
+	struct selinux_state *state = fsi->state;
 	char *scon = NULL, *tcon = NULL;
 	u32 ssid, tsid;
 	u16 tclass;
 	struct av_decision avd;
 	ssize_t length;
-
-	// apply to all app uids
-	if (likely(current_uid().val < 10000 || !ksu_selinux_hide_running))
-		return sel_write_access(file, buf, size);
 
 	length = avc_has_perm(&selinux_state,
 			      current_sid(), SECINITSID_SECURITY,
@@ -1075,15 +1074,15 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 	if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
 		goto out;
 
-	length = security_context_str_to_sid(&fake_state, scon, &ssid, GFP_KERNEL);
+	length = susfs_security_context_str_to_sid(state, scon, &ssid, GFP_KERNEL);
 	if (length)
 		goto out;
 
-	length = security_context_str_to_sid(&fake_state, tcon, &tsid, GFP_KERNEL);
+	length = susfs_security_context_str_to_sid(state, tcon, &tsid, GFP_KERNEL);
 	if (length)
 		goto out;
 
-	security_compute_av_user(&fake_state, ssid, tsid, tclass, &avd);
+	susfs_security_compute_av_user(state, ssid, tsid, tclass, &avd);
 
 	length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT,
 			  "%x %x %x %x %u %x",
@@ -1094,6 +1093,13 @@ out:
 	kfree(tcon);
 	kfree(scon);
 	return length;
+}
+
+static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size)
+{
+	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running)))
+		return susfs_sel_write_access(file, buf, size);
+	return sel_write_access(file, buf, size);
 }
 #endif // #ifdef CONFIG_KSU_SUSFS
 

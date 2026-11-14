@@ -23,6 +23,10 @@
 #include "selinux/selinux.h"
 #include "feature/adb_root.h"
 #include "feature/selinux_hide.h"
+#include "feature/module_blacklist.h"
+#include "feature/shell_su_adb_only.h"
+#include "infra/symbol_resolver.h"
+#include "preinit/preinit.h"
 #include "hook/setuid_hook.h"
 #include "feature/sucompat.h"
 
@@ -76,6 +80,9 @@ module_param_named(norc, ksu_no_custom_rc, bool, 0);
 
 int __init kernelsu_init(void)
 {
+    int ret;
+
+    pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
 #ifdef CONFIG_KSU_DEBUG
     pr_alert("*************************************************************");
     pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
@@ -96,9 +103,21 @@ int __init kernelsu_init(void)
         return -ENOSYS;
     }
 
+    pr_info("initializing symbol resolver\n");
+    ksu_init_symbol_resolver();
+
+    ret = ksu_selinux_inode_init();
+    if (ret) {
+        put_cred(ksu_cred);
+        ksu_cred = NULL;
+        return ret;
+    }
+
 #ifdef CONFIG_KSU_SUSFS
     susfs_init();
 #endif // #ifdef KSU_SUSFS
+
+    ksu_module_blacklist_init();
 
     ksu_feature_init();
 
@@ -114,11 +133,15 @@ int __init kernelsu_init(void)
 
     ksu_selinux_hide_init();
 
+    ksu_shell_su_adb_only_init();
+
     ksu_allowlist_init();
 
     ksu_throne_tracker_init();
 
     ksu_ksud_init();
+
+    ksu_preinit_init();
 
     ksu_file_wrapper_init();
 
@@ -131,6 +154,8 @@ void __exit kernelsu_exit(void)
 
     ksu_ksud_exit();
 
+    ksu_preinit_exit();
+
     // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
     synchronize_rcu();
 
@@ -141,6 +166,8 @@ void __exit kernelsu_exit(void)
 
     ksu_allowlist_exit();
 
+    ksu_shell_su_adb_only_exit();
+
     ksu_selinux_hide_exit();
 
     ksu_adb_root_exit();
@@ -148,6 +175,8 @@ void __exit kernelsu_exit(void)
     ksu_sulog_exit();
 
     ksu_feature_exit();
+
+    ksu_module_blacklist_exit();
 
     put_cred(ksu_cred);
 }
