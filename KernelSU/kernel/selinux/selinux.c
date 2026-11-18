@@ -5,6 +5,77 @@
 #include "linux/version.h"
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
+#include "infra/symbol_resolver.h"
+
+#ifdef CONFIG_ANDROID
+#define ksu_security_secid_to_secctx security_secid_to_secctx
+#define ksu_security_release_secctx security_release_secctx
+#else
+int ksu_security_secctx_to_secid(const char *secdata, u32 seclen, u32 *secid)
+{
+    static int (*real_func)(const char *, u32, u32 *) = NULL;
+    if (!real_func) {
+        real_func = (void *)find_kernel_symbol_exact("security_secctx_to_secid");
+        if (!real_func) pr_warn_once("KernelSU: failed to resolve security_secctx_to_secid\n");
+    }
+    if (real_func) {
+        return real_func(secdata, seclen, secid);
+    }
+    return -1;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+static int ksu_security_secid_to_secctx(u32 secid, struct lsm_context *cp)
+{
+    static int (*real_func)(u32, struct lsm_context *) = NULL;
+    if (!real_func) {
+        real_func = (void *)find_kernel_symbol_exact("security_secid_to_secctx");
+        if (!real_func) pr_warn_once("KernelSU: failed to resolve security_secid_to_secctx\n");
+    }
+    if (real_func) {
+        return real_func(secid, cp);
+    }
+    return -1;
+}
+
+static void ksu_security_release_secctx(struct lsm_context *cp)
+{
+    static void (*real_func)(struct lsm_context *) = NULL;
+    if (!real_func) {
+        real_func = (void *)find_kernel_symbol_exact("security_release_secctx");
+        if (!real_func) pr_warn_once("KernelSU: failed to resolve security_release_secctx\n");
+    }
+    if (real_func) {
+        real_func(cp);
+    }
+}
+#else
+static int ksu_security_secid_to_secctx(u32 secid, char **secdata, u32 *seclen)
+{
+    static int (*real_func)(u32, char **, u32 *) = NULL;
+    if (!real_func) {
+        real_func = (void *)find_kernel_symbol_exact("security_secid_to_secctx");
+        if (!real_func) pr_warn_once("KernelSU: failed to resolve security_secid_to_secctx\n");
+    }
+    if (real_func) {
+        return real_func(secid, secdata, seclen);
+    }
+    return -1;
+}
+
+static void ksu_security_release_secctx(char *secdata, u32 seclen)
+{
+    static void (*real_func)(char *, u32) = NULL;
+    if (!real_func) {
+        real_func = (void *)find_kernel_symbol_exact("security_release_secctx");
+        if (!real_func) pr_warn_once("KernelSU: failed to resolve security_release_secctx\n");
+    }
+    if (real_func) {
+        real_func(secdata, seclen);
+    }
+}
+#endif
+#endif
 
 /*
  * Cached SID values for frequently checked contexts.
@@ -13,7 +84,7 @@
  *
  * A value of 0 means "no cached SID is available" for that context.
  * This covers both the initial "not yet cached" state and any case
- * where resolving the SID (e.g. via security_secctx_to_secid) failed.
+ * where resolving the SID (e.g. via ksu_security_secctx_to_secid) failed.
  * In all such cases we intentionally fall back to the slower
  * string-based comparison path; this degrades performance only and
  * does not cause a functional failure.
@@ -38,9 +109,10 @@ static int transive_to_domain(const char *domain, struct cred *cred, bool clear_
         pr_err("tsec == NULL!\n");
         return -1;
     }
-    error = security_secctx_to_secid(domain, strlen(domain), &sid);
+    error = ksu_security_secctx_to_secid(domain, strlen(domain), &sid);
     if (error) {
-        pr_info("security_secctx_to_secid %s -> sid: %d, error: %d\n", domain, sid, error);
+        pr_info("ksu_security_secctx_to_secid %s -> sid: %d, error: %d\n", domain,
+                sid, error);
     }
     if (!error) {
         tsec->sid = sid;
@@ -97,17 +169,17 @@ struct lsm_context {
     u32 len;
 };
 
-static int __security_secid_to_secctx(u32 secid, struct lsm_context *cp)
+static int __ksu_security_secid_to_secctx(u32 secid, struct lsm_context *cp)
 {
-    return security_secid_to_secctx(secid, &cp->context, &cp->len);
+    return ksu_security_secid_to_secctx(secid, &cp->context, &cp->len);
 }
-static void __security_release_secctx(struct lsm_context *cp)
+static void __ksu_security_release_secctx(struct lsm_context *cp)
 {
-    security_release_secctx(cp->context, cp->len);
+    ksu_security_release_secctx(cp->context, cp->len);
 }
 #else
-#define __security_secid_to_secctx security_secid_to_secctx
-#define __security_release_secctx security_release_secctx
+#define __ksu_security_secid_to_secctx ksu_security_secid_to_secctx
+#define __ksu_security_release_secctx ksu_security_release_secctx
 #endif
 
 /*
@@ -119,7 +191,8 @@ void cache_sid(void)
 {
     int err;
 
-    err = security_secctx_to_secid(KERNEL_SU_CONTEXT, strlen(KERNEL_SU_CONTEXT), &cached_su_sid);
+    err = ksu_security_secctx_to_secid(KERNEL_SU_CONTEXT, strlen(KERNEL_SU_CONTEXT),
+                                   &cached_su_sid);
     if (err) {
         pr_warn("Failed to cache kernel su domain SID: %d\n", err);
         cached_su_sid = 0;
@@ -127,7 +200,8 @@ void cache_sid(void)
         pr_info("Cached su SID: %u\n", cached_su_sid);
     }
 
-    err = security_secctx_to_secid(ZYGOTE_CONTEXT, strlen(ZYGOTE_CONTEXT), &cached_zygote_sid);
+    err = ksu_security_secctx_to_secid(ZYGOTE_CONTEXT, strlen(ZYGOTE_CONTEXT),
+                                   &cached_zygote_sid);
     if (err) {
         pr_warn("Failed to cache zygote SID: %d\n", err);
         cached_zygote_sid = 0;
@@ -135,7 +209,8 @@ void cache_sid(void)
         pr_info("Cached zygote SID: %u\n", cached_zygote_sid);
     }
 
-    err = security_secctx_to_secid(INIT_CONTEXT, strlen(INIT_CONTEXT), &cached_init_sid);
+    err = ksu_security_secctx_to_secid(INIT_CONTEXT, strlen(INIT_CONTEXT),
+                                   &cached_init_sid);
     if (err) {
         pr_warn("Failed to cache init SID: %d\n", err);
         cached_init_sid = 0;
@@ -151,7 +226,8 @@ void cache_sid(void)
         pr_info("Cached adbd SID: %u\n", cached_adbd_sid);
     }
 
-    err = security_secctx_to_secid(KSU_FILE_CONTEXT, strlen(KSU_FILE_CONTEXT), &ksu_file_sid);
+    err = ksu_security_secctx_to_secid(KSU_FILE_CONTEXT, strlen(KSU_FILE_CONTEXT),
+                                   &ksu_file_sid);
     if (err) {
         pr_warn("Failed to cache ksu_file SID: %d\n", err);
         ksu_file_sid = 0;
@@ -164,7 +240,8 @@ void cache_sid(void)
  * Fast path: compare task's SID directly against cached value.
  * Falls back to string comparison if cache is not initialized.
  */
-static bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fallback_context)
+static bool is_sid_match(const struct cred *cred, u32 cached_sid,
+                         const char *fallback_context)
 {
     if (!cred) {
         return false;
@@ -186,11 +263,11 @@ static bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fa
     // Slow path fallback: string comparison (only before cache is initialized)
     struct lsm_context ctx;
     bool result;
-    if (__security_secid_to_secctx(tsec->sid, &ctx)) {
+    if (__ksu_security_secid_to_secctx(tsec->sid, &ctx)) {
         return false;
     }
     result = strncmp(fallback_context, ctx.context, ctx.len) == 0;
-    __security_release_secctx(&ctx);
+    __ksu_security_release_secctx(&ctx);
     return result;
 }
 
@@ -234,93 +311,3 @@ void escape_to_root_for_adb_root(void)
     }
     commit_creds(cred);
 }
-
-#define KERNEL_INIT_DOMAIN "u:r:init:s0"
-#define KERNEL_ZYGOTE_DOMAIN "u:r:zygote:s0"
-#define KERNEL_ZYGOTE_NEXT_DOMAIN "u:r:zygote_next:s0"
-#define KERNEL_PRIV_APP_DOMAIN "u:r:priv_app:s0:c512,c768"
-
-u32 susfs_ksu_sid __read_mostly = 0;
-u32 susfs_init_sid __read_mostly = 0;
-u32 susfs_zygote_sid __read_mostly = 0;
-u32 susfs_zygote_next_sid __read_mostly = 0;
-u32 susfs_priv_app_sid __read_mostly = 0;
-
-static inline void susfs_set_sid(const char *secctx_name, u32 *out_sid)
-{
-    int err;
-    
-    if (!secctx_name || !out_sid) {
-        pr_err("secctx_name || out_sid is NULL\n");
-        return;
-    }
-
-    err = security_secctx_to_secid(secctx_name, strlen(secctx_name),
-                       out_sid);
-    if (err) {
-        pr_err("failed setting sid for '%s', err: %d\n", secctx_name, err);
-        return;
-    }
-    pr_info("sid '%u' is set for secctx_name '%s'\n", *out_sid, secctx_name);
-}
-
-bool susfs_is_sid_equal(const struct cred *cred, u32 sid2) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
-    const struct task_security_struct *tsec = selinux_cred(cred);
-#else
-    const struct cred_security_struct *tsec = selinux_cred(cred);
-#endif
-
-    if (!tsec) {
-        return false;
-    }
-    return tsec->sid == sid2;
-}
-
-u32 susfs_get_sid_from_name(const char *secctx_name)
-{
-    u32 out_sid = 0;
-    int err;
-    
-    if (!secctx_name) {
-        pr_err("secctx_name is NULL\n");
-        return 0;
-    }
-    err = security_secctx_to_secid(secctx_name, strlen(secctx_name),
-                       &out_sid);
-    if (err) {
-        pr_err("failed getting sid from secctx_name: %s, err: %d\n", secctx_name, err);
-        return 0;
-    }
-    return out_sid;
-}
-
-u32 susfs_get_current_sid(void) {
-    return current_sid();
-}
-
-bool susfs_is_current_zygote_domain(void) {
-    return unlikely(current_sid() == susfs_zygote_sid);
-}
-
-bool susfs_is_current_zygote_next_domain(void) {
-    return unlikely(current_sid() == susfs_zygote_next_sid);
-}
-
-bool susfs_is_current_ksu_domain(void) {
-    return unlikely(current_sid() == susfs_ksu_sid);
-}
-
-bool susfs_is_current_init_domain(void) {
-    return unlikely(current_sid() == susfs_init_sid);
-}
-
-void susfs_set_batch_sid(void)
-{
-    susfs_set_sid(KERNEL_ZYGOTE_DOMAIN, &susfs_zygote_sid);
-    susfs_set_sid(KERNEL_ZYGOTE_NEXT_DOMAIN, &susfs_zygote_next_sid);
-    susfs_set_sid(KERNEL_SU_CONTEXT, &susfs_ksu_sid);
-    susfs_set_sid(KERNEL_INIT_DOMAIN, &susfs_init_sid);
-    susfs_set_sid(KERNEL_PRIV_APP_DOMAIN, &susfs_priv_app_sid);
-}
-

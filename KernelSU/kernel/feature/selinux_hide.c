@@ -1,5 +1,9 @@
 #include "selinux_hide.h"
+#include "infra/symbol_resolver.h"
+#include "linux/jump_label.h"
+#include "linux/rcupdate.h"
 #include "selinux/sepolicy.h"
+#include "ss/policydb.h"
 #include <linux/cred.h>
 #include <linux/cpu.h>
 #include <linux/memory.h>
@@ -12,7 +16,6 @@
 #include <net/genetlink.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
-#include <linux/version.h>
 // security/selinux/include/security.h
 #include <security.h>
 #include <ss/context.h>
@@ -21,13 +24,16 @@
 #include <ss/conditional.h>
 #include "avc.h"
 #include "klog.h" // IWYU pragma: keep
+#include "linux/kallsyms.h"
 #include "objsec.h"
+#include "hook/patch_memory.h"
 #include "ksu.h"
 #include "policy/feature.h"
+#include "hook/lsm_hook.h"
 
 static DEFINE_MUTEX(selinux_hide_mutex);
-bool ksu_selinux_hide_enabled __read_mostly = false;
-bool ksu_selinux_hide_running __read_mostly = false;
+static bool ksu_selinux_hide_enabled __read_mostly = false;
+static bool ksu_selinux_hide_running __read_mostly = false;
 
 enum sel_inos {
     SEL_ROOT_INO = 2,
@@ -53,11 +59,14 @@ enum sel_inos {
     SEL_INO_NEXT, /* The next inode number to use */
 };
 
+typedef ssize_t (*write_op_fn)(struct file *, char *, size_t);
+
+static write_op_fn *selinux_write_op;
+
 static int security_context_to_sid_with_policy(struct selinux_policy *policy, const char *scontext, u32 scontext_len,
                                                u32 *sid, u32 def_sid, gfp_t gfp_flags, u32 *orig_sid_p, int *orig_rc_p);
 static int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
                                                u32 *scontext_len);
-static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid);
 static void security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, u32 tsid, u16 tclass,
                                                  struct av_decision *avd);
 static void (*security_dump_masked_av_fn)(struct policydb *policydb, struct context *scontext, struct context *tcontext,
@@ -65,6 +74,9 @@ static void (*security_dump_masked_av_fn)(struct policydb *policydb, struct cont
 static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct context *scontext,
                                             struct context *tcontext, u16 tclass, struct av_decision *avd,
                                             struct extended_perms *xperms) = NULL;
+
+static write_op_fn *context_write, *access_write;
+static write_op_fn orig_context_write, orig_access_write;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 #define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
@@ -80,8 +92,12 @@ static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct co
 #define ksu_task_security_struct cred_security_struct
 #endif
 
-ssize_t my_write_context(struct file *file, char *buf, size_t size)
+static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
+    // apply to all app uids
+    if (likely(current_uid().val < 10000)) {
+        return orig_context_write(file, buf, size);
+    }
     char *canon = NULL;
     u32 sid, len;
     ssize_t length;
@@ -114,8 +130,12 @@ out:
     return length;
 }
 
-ssize_t my_write_access(struct file *file, char *buf, size_t size)
+static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 {
+    // apply to all app uids
+    if (likely(current_uid().val < 10000)) {
+        return orig_access_write(file, buf, size);
+    }
     char *scon = NULL, *tcon = NULL;
     u32 ssid, tsid, sconlen, tconlen;
     u16 tclass;
@@ -167,6 +187,9 @@ out:
     return length;
 }
 
+static int my_setprocattr(const char *name, void *value, size_t size);
+struct ksu_lsm_hook selinux_setprocattr_hook = KSU_LSM_HOOK_INIT(setprocattr, "selinux_setprocattr", my_setprocattr, 0);
+
 /*
  * get the security ID of a set of credentials
  */
@@ -205,8 +228,17 @@ static u32 ptrace_parent_sid(void)
     return sid;
 }
 
-int my_setprocattr(const char *name, void *value, size_t size)
+typedef int (*setprocattr_fn)(const char *name, void *value, size_t size);
+static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
 {
+    if (likely(current_uid().val < 10000)) {
+        goto call_orig;
+    }
+
+    if (strcmp(name, "current")) {
+        goto call_orig;
+    }
+
     struct ksu_task_security_struct *tsec;
     struct cred *new;
     u32 mysid = current_sid(), sid = 0, tmp_sid, ptsid;
@@ -223,16 +255,10 @@ int my_setprocattr(const char *name, void *value, size_t size)
             str[size - 1] = 0;
             size--;
         }
-        error = security_context_to_sid_live(value, size, &sid);
-        if (error == -EAGAIN) {
-            // stale type mark, use the dual parse
-            error2 = security_context_to_sid_with_policy(backup_sepolicy, value, size, &tmp_sid, SECSID_NULL,
-                                                         GFP_KERNEL, &sid, &error);
-            if (error2 || error)
-                return error2 ?: error;
-        } else if (error) {
-            return error;
-        }
+        error2 = security_context_to_sid_with_policy(backup_sepolicy, value, size, &tmp_sid, SECSID_NULL, GFP_KERNEL,
+                                                     &sid, &error);
+        if (error2 || error)
+            return error2 ?: error;
     }
 
     new = prepare_creds();
@@ -278,12 +304,15 @@ int my_setprocattr(const char *name, void *value, size_t size)
 abort_change:
     abort_creds(new);
     return error;
+
+call_orig:
+    return ((setprocattr_fn)selinux_setprocattr_hook.original)(name, value, size);
 }
 
-DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
-struct page *fake_status = NULL;
+static DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
+static struct page *fake_status = NULL;
 
-void initialize_fake_status()
+static void initialize_fake_status()
 {
     mutex_lock(&selinux_state.status_lock);
     if (fake_status)
@@ -294,7 +323,7 @@ void initialize_fake_status()
     }
 
     struct selinux_kernel_status *status = page_address(selinux_state.status_page);
-    if (!status->enforcing) {
+    if (!status->enforcing && !ksu_late_loaded) {
         pr_warn("initialize_fake_status: skip not enforcing\n");
         goto out;
     }
@@ -307,6 +336,22 @@ void initialize_fake_status()
 
     struct selinux_kernel_status *new_status = page_address(new_page);
     memcpy(new_status, status, sizeof(*status));
+    if (ksu_late_loaded) {
+        // In late_load mode the loader may have reloaded sepolicy before us,
+        // so the captured page is not stock. Serve what a stock boot ends
+        // with instead: creation sentinel below 6.10, one load plus one
+        // setenforce above.
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+        new_status->sequence = 4;
+        new_status->policyload = 1;
+#else
+        new_status->sequence = 0;
+        new_status->policyload = 0;
+#endif
+        if (!new_status->enforcing) {
+            new_status->enforcing = 1;
+        }
+    }
 
     fake_status = new_page;
     pr_info("initialize_fake_status initialized: sequence=%d, policyload=%d, enforcing=%d\n", new_status->sequence,
@@ -316,32 +361,120 @@ out:
     mutex_unlock(&selinux_state.status_lock);
 }
 
-void ksu_selinux_hide_handle_second_stage()
+typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
+static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
+static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
-    initialize_fake_status();
-    // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
-    if (fake_status)
-        static_key_disable(&fake_status_initialize_key.key);
-    else
-        pr_warn("selinux_hide: fake status need late initialization\n");
+    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
+        void *data;
+        mutex_lock(&selinux_state.status_lock);
+        data = fake_status;
+        mutex_unlock(&selinux_state.status_lock);
+        if (data) {
+            filp->private_data = data;
+            return 0;
+        }
+    }
+
+    int ret = orig_sel_open_handle_status(inode, filp);
+    if (static_branch_unlikely(&fake_status_initialize_key) && !ret && !fake_status) {
+        initialize_fake_status();
+    }
+    return ret;
 }
 
-void ksu_selinux_hide_handle_post_fs_data()
-{
-    static_key_disable(&fake_status_initialize_key.key);
-    if (!fake_status)
-        pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
-}
-
+static void hook_selinux_status_open();
+static void ksu_selinux_hide_unhook();
 static int ksu_selinux_hide_enable()
 {
+    int ret;
     pr_info("selinux_hide: init selinux hide\n");
     if (!backup_sepolicy) {
         pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
         return -EAGAIN;
     }
+    selinux_write_op = find_kernel_symbol_exact("write_op");
+    if (!selinux_write_op) {
+        pr_err("selinux_hide: no write_op found!\n");
+        return -ENOSYS;
+    }
+    hook_selinux_status_open();
+
+    security_dump_masked_av_fn = find_kernel_symbol_exact("security_dump_masked_av");
+    if (!security_dump_masked_av_fn) {
+        pr_warn("security_dump_masked_av not found!\n");
+    }
+    context_struct_compute_av_fn = find_kernel_symbol_exact("context_struct_compute_av");
+    if (!context_struct_compute_av_fn) {
+        pr_warn("context_struct_compute_av not found!\n");
+    }
+
+    context_write = &selinux_write_op[SEL_CONTEXT];
+    pr_info("selinux_hide: context_write: 0x%lx [%pSb]\n", (unsigned long)*context_write, *context_write);
+    write_op_fn my = my_write_context;
+    orig_context_write = *context_write;
+    ret = ksu_patch_text(context_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    if (ret) {
+        pr_err("selinux_hide: init: patch_text context_write err: %d\n", ret);
+        goto unhook;
+    }
+
+    access_write = &selinux_write_op[SEL_ACCESS];
+    pr_info("selinux_hide: access_write: 0x%lx [%pSb]\n", (unsigned long)*access_write, *access_write);
+    my = my_write_access;
+    orig_access_write = *access_write;
+    ret = ksu_patch_text(access_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    if (ret) {
+        pr_err("selinux_hide: init: patch_text access_write err: %d\n", ret);
+        goto unhook;
+    }
+
+    ret = ksu_lsm_hook(&selinux_setprocattr_hook);
+    if (ret) {
+        pr_err("selinux_hide: init: selinux_setprocattr_hook err: %d\n", ret);
+        goto unhook;
+    }
 
     return 0;
+
+unhook:
+    ksu_selinux_hide_unhook();
+    return -ENOSYS;
+}
+
+static void ksu_selinux_hide_unhook()
+{
+    int ret;
+    if (orig_context_write) {
+        ret =
+            ksu_patch_text(context_write, &orig_context_write, sizeof(orig_context_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_context_write = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text context_write err: %d\n", ret);
+        }
+    }
+    if (orig_access_write) {
+        ret = ksu_patch_text(access_write, &orig_access_write, sizeof(orig_access_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_access_write = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text access_write err: %d\n", ret);
+        }
+    }
+    if (sel_open_handle_status_slot && orig_sel_open_handle_status) {
+        ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
+                             sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        orig_sel_open_handle_status = NULL;
+        if (ret) {
+            pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\n", ret);
+        }
+    }
+    ksu_lsm_unhook(&selinux_setprocattr_hook);
+}
+
+static void ksu_selinux_hide_disable()
+{
+    pr_info("selinux_hide: exit selinux hide\n");
+    ksu_selinux_hide_unhook();
 }
 
 static int selinux_hide_feature_get(u64 *value)
@@ -366,11 +499,10 @@ static int selinux_hide_feature_set(u64 value)
         }
     } else {
         if (ksu_selinux_hide_running) {
+            ksu_selinux_hide_disable();
             ksu_selinux_hide_running = false;
         }
     }
-    pr_info("selinux_hide: ksu_selinux_hide_enabled: %d, ksu_selinux_hide_running: %d\n",
-            ksu_selinux_hide_enabled, ksu_selinux_hide_running);
     mutex_unlock(&selinux_hide_mutex);
     return ret;
 }
@@ -382,18 +514,65 @@ static const struct ksu_feature_handler selinux_hide_handler = {
     .set_handler = selinux_hide_feature_set,
 };
 
+void ksu_selinux_hide_handle_second_stage()
+{
+    initialize_fake_status();
+    // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
+    if (fake_status) {
+        static_key_disable(&fake_status_initialize_key.key);
+    } else {
+        pr_warn("selinux_hide: fake status need late initialization\n");
+    }
+}
+
+void ksu_selinux_hide_handle_post_fs_data()
+{
+    static_key_disable(&fake_status_initialize_key.key);
+    if (!fake_status) {
+        pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
+    }
+}
+
+static void hook_selinux_status_open()
+{
+    if (orig_sel_open_handle_status)
+        return;
+    if (!sel_open_handle_status_slot) {
+        struct file_operations *ops = find_kernel_symbol_exact("sel_handle_status_ops");
+        if (!ops) {
+            pr_err("selinux_hide: sel_handle_status_ops not found, fake status will not work\n");
+            return;
+        }
+        sel_open_handle_status_slot = &ops->open;
+    }
+    sel_open_handle_status_fn new_fn = my_sel_open_handle_status;
+    orig_sel_open_handle_status = *sel_open_handle_status_slot;
+    int ret = ksu_patch_text(sel_open_handle_status_slot, &new_fn, sizeof(new_fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    if (ret) {
+        pr_err("selinux_hide: init: patch_text sel_open_handle_status err: %d\n", ret);
+        sel_open_handle_status_slot = NULL;
+        orig_sel_open_handle_status = NULL;
+    }
+}
+
 void __init ksu_selinux_hide_init()
 {
     if (ksu_register_feature_handler(&selinux_hide_handler)) {
         pr_err("Failed to register selinux_hide feature handler\n");
     }
-    static_key_enable(&fake_status_initialize_key.key);
+    if (ksu_late_loaded) {
+        initialize_fake_status();
+    } else {
+        static_key_enable(&fake_status_initialize_key.key);
+    }
+    hook_selinux_status_open();
 }
 
 void __exit ksu_selinux_hide_exit()
 {
     mutex_lock(&selinux_hide_mutex);
     if (ksu_selinux_hide_running) {
+        ksu_selinux_hide_disable();
         ksu_selinux_hide_running = false;
     }
     mutex_unlock(&selinux_hide_mutex);
@@ -422,122 +601,106 @@ void ksu_selinux_hide_drop_backup_if_unused()
  * Caveat:  Mutates scontext.
  */
 static int string_to_context_struct(struct policydb *pol, struct policydb *orig_pol, struct sidtab *sidtabp,
-                                    struct sidtab *orig_sidtabp, char *scontext, const char *source, u32 source_len,
-                                    struct context *ctx, struct context *orig_ctx, u32 policy_generation, u32 def_sid,
-                                    int *orig_rc_p)
+                                    struct sidtab *orig_sidtabp, char *scontext, char *orig_scontext,
+                                    struct context *ctx, struct context *orig_ctx, u32 def_sid, int *orig_rc_p)
 {
     struct role_datum *role, *orig_role;
     struct type_datum *typdatum, *orig_typdatum;
     struct user_datum *usrdatum, *orig_usrdatum;
-    char *scontextp, *p, oldc;
-    bool orig_valid = true;
-    bool live_valid = true;
-    int rc = -EINVAL, orig_rc = -EINVAL;
-    int type_is_original;
+    char *scontextp, *orig_scontextp, *p, *orig_p, oldc, orig_oldc;
+    int rc = 0, orig_rc = 0;
 
     context_init(ctx);
     context_init(orig_ctx);
 
-    // split fields once
-    // look up both policies
+    /* Parse the security context. */
+
+    orig_rc = rc = -EINVAL;
     scontextp = scontext;
+    orig_scontextp = orig_scontext;
 
     /* Extract the user. */
     p = scontextp;
-    while (*p && *p != ':')
+    orig_p = orig_scontextp;
+    while (*p && *p != ':') {
         p++;
+        orig_p++;
+    }
 
     if (*p == 0)
         goto out;
 
-    *p++ = 0;
+    *orig_p++ = *p++ = 0;
 
     usrdatum = symtab_search(&pol->p_users, scontextp);
-    orig_usrdatum = symtab_search(&orig_pol->p_users, scontextp);
-    if (usrdatum)
-        ctx->user = usrdatum->value;
-    else
-        live_valid = false;
+    orig_usrdatum = symtab_search(&orig_pol->p_users, orig_scontextp);
+    if (!usrdatum)
+        goto out;
+
+    ctx->user = usrdatum->value;
     if (orig_usrdatum)
         orig_ctx->user = orig_usrdatum->value;
-    else
-        orig_valid = false;
 
     /* Extract role. */
     scontextp = p;
-    while (*p && *p != ':')
+    orig_scontextp = orig_p;
+    while (*p && *p != ':') {
         p++;
+        orig_p++;
+    }
 
     if (*p == 0)
         goto out;
 
-    *p++ = 0;
+    *orig_p++ = *p++ = 0;
 
     role = symtab_search(&pol->p_roles, scontextp);
-    orig_role = symtab_search(&orig_pol->p_roles, scontextp);
-    if (role)
-        ctx->role = role->value;
-    else
-        live_valid = false;
+    orig_role = symtab_search(&orig_pol->p_roles, orig_scontextp);
+    if (!role)
+        goto out;
+    ctx->role = role->value;
     if (orig_role)
         orig_ctx->role = orig_role->value;
-    else
-        orig_valid = false;
 
     /* Extract type. */
     scontextp = p;
-    while (*p && *p != ':')
+    orig_scontextp = orig_p;
+    while (*p && *p != ':') {
         p++;
+        orig_p++;
+    }
     oldc = *p;
-    *p++ = 0;
+    orig_oldc = *orig_p;
+    *orig_p++ = *p++ = 0;
 
     typdatum = symtab_search(&pol->p_types, scontextp);
-    if (!typdatum || typdatum->attribute) {
-        live_valid = false;
-    } else {
-        ctx->type = typdatum->value;
-        // Type values stay stable when KSU copies the live policy
-        type_is_original = ksu_type_is_original(orig_pol, policy_generation, typdatum->value);
-        if (type_is_original < 0) {
-            orig_typdatum = symtab_search(&orig_pol->p_types, scontextp);
-            if (orig_typdatum && !orig_typdatum->attribute)
-                orig_ctx->type = orig_typdatum->value;
-            else
-                orig_valid = false;
-        } else if (type_is_original) {
-            orig_ctx->type = typdatum->value;
-        } else {
-            orig_valid = false;
-        }
-    }
-
-    if (!live_valid)
+    orig_typdatum = symtab_search(&orig_pol->p_types, orig_scontextp);
+    if (!typdatum || typdatum->attribute)
         goto out;
 
+    ctx->type = typdatum->value;
+    if (orig_typdatum && !orig_typdatum->attribute)
+        orig_ctx->type = orig_typdatum->value;
+
     rc = mls_context_to_sid(pol, oldc, p, ctx, sidtabp, def_sid);
-    if (orig_valid) {
-        if (oldc) {
-            size_t offset = p - scontext;
-
-            // restore MLS suffix for live policy
-            memcpy(p, source + offset, source_len - offset);
-            p[source_len - offset] = '\0';
-        }
-        // validate live context with live policy
-        orig_rc = mls_context_to_sid(orig_pol, oldc, p, orig_ctx, orig_sidtabp, def_sid);
-        if (!orig_rc && !policydb_context_isvalid(orig_pol, orig_ctx))
-            orig_rc = -EINVAL;
-    }
-
-    if (!rc && !policydb_context_isvalid(pol, ctx))
-        rc = -EINVAL;
-out:
+    orig_rc = mls_context_to_sid(orig_pol, orig_oldc, orig_p, orig_ctx, orig_sidtabp, def_sid);
     if (rc) {
-        context_destroy(ctx);
-        // ignore live result if backup fails
         orig_rc = -EINVAL;
+        goto out;
     }
-    if (rc || orig_rc)
+
+    /* Check the validity of the new context. */
+    orig_rc = rc = -EINVAL;
+    if (policydb_context_isvalid(pol, ctx)) {
+        rc = 0;
+    }
+    if (policydb_context_isvalid(orig_pol, ctx)) {
+        orig_rc = 0;
+    }
+out:
+    if (rc)
+        context_destroy(ctx);
+    if (orig_rc)
         context_destroy(orig_ctx);
     *orig_rc_p = orig_rc;
     return rc;
@@ -549,9 +712,9 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
     struct selinux_policy *orig_policy;
     struct policydb *policydb, *orig_policydb;
     struct sidtab *sidtab, *orig_sidtab;
-    char *scontext2;
+    char *scontext2, *scontext3, *str = NULL;
     struct context context, orig_context;
-    int rc = 0, orig_rc = -EINVAL;
+    int rc = 0, orig_rc = 0;
     u32 orig_sid;
 
     /* An empty security context is never valid. */
@@ -563,190 +726,45 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
     if (!scontext2)
         return -ENOMEM;
 
+    scontext3 = kmemdup_nul(scontext, scontext_len, gfp_flags);
+    if (!scontext3) {
+        kfree(scontext2);
+        return -ENOMEM;
+    }
+
     // removed: if (!selinux_initialized())
     *sid = SECSID_NULL;
     if (orig_sid_p)
         *orig_sid_p = SECSID_NULL;
 
     // removed: if (force)
-retry:
     rcu_read_lock();
-    policydb = &policy->policydb;
-    sidtab = policy->sidtab;
     orig_policy = rcu_dereference(selinux_state.policy);
     orig_policydb = &orig_policy->policydb;
     orig_sidtab = orig_policy->sidtab;
-
-    // parse both policies together
-    orig_rc = -EINVAL;
-    rc = string_to_context_struct(policydb, orig_policydb, sidtab, orig_sidtab, scontext2, scontext, scontext_len,
-                                  &context, &orig_context, orig_policy->latest_granting, def_sid, &orig_rc);
-    if (rc)
-        goto out_unlock;
-
-    // update backup sidtab first
-    rc = sidtab_context_to_sid(sidtab, &context, sid);
-    context_destroy(&context);
-    if (rc) {
-        if (!orig_rc)
+    policydb = &policy->policydb;
+    sidtab = policy->sidtab;
+    rc = string_to_context_struct(policydb, orig_policydb, sidtab, orig_sidtab, scontext2, scontext3, &context,
+                                  &orig_context, def_sid, &orig_rc);
+    if (!rc) {
+        rc = sidtab_context_to_sid(sidtab, &context, sid);
+        // rc should not be frozen
+        context_destroy(&context);
+        // removed: if (rc == -ESTALE)
+        if (!orig_rc) {
+            // sync to global sidtab
+            orig_rc = sidtab_context_to_sid(orig_sidtab, &orig_context, &orig_sid);
+            if (orig_sid_p)
+                *orig_sid_p = orig_sid;
             context_destroy(&orig_context);
-        // backup sidtab is not reloaded
-        orig_rc = rc;
-        goto out_unlock;
+        }
     }
-
-    if (orig_rc)
-        goto out_unlock;
-
-    // only sync valid contexts
-    // sync to live sidtab
-    orig_rc = sidtab_context_to_sid(orig_sidtab, &orig_context, &orig_sid);
-    context_destroy(&orig_context);
-    if (!orig_rc && orig_sid_p)
-        *orig_sid_p = orig_sid;
-    if (orig_rc == -ESTALE) {
-        // retry after live policy reload
-        rcu_read_unlock();
-        memcpy(scontext2, scontext, scontext_len);
-        scontext2[scontext_len] = '\0';
-        goto retry;
-    }
-out_unlock:
     rcu_read_unlock();
     if (orig_rc_p)
         *orig_rc_p = orig_rc;
+    kfree(scontext3);
     kfree(scontext2);
-    return rc;
-}
-
-/*
- * Caveat:  Mutates scontext.
- */
-static int backup_string_to_context_struct(struct policydb *pol, struct policydb *live_pol, struct sidtab *sidtabp,
-                                           char *scontext, struct context *ctx, u32 policy_generation, u32 def_sid)
-{
-    struct role_datum *role;
-    struct type_datum *typdatum;
-    struct user_datum *usrdatum;
-    char *scontextp, *p, oldc;
-    int rc = 0, type_is_original;
-
-    context_init(ctx);
-
-    /* Parse the security context. */
-
-    rc = -EINVAL;
-    scontextp = scontext;
-
-    /* Extract the user. */
-    p = scontextp;
-    while (*p && *p != ':')
-        p++;
-
-    if (*p == 0)
-        goto out;
-
-    *p++ = 0;
-
-    usrdatum = symtab_search(&pol->p_users, scontextp);
-    if (!usrdatum)
-        goto out;
-
-    ctx->user = usrdatum->value;
-
-    /* Extract role. */
-    scontextp = p;
-    while (*p && *p != ':')
-        p++;
-
-    if (*p == 0)
-        goto out;
-
-    *p++ = 0;
-
-    role = symtab_search(&pol->p_roles, scontextp);
-    if (!role)
-        goto out;
-    ctx->role = role->value;
-
-    /* Extract type. */
-    scontextp = p;
-    while (*p && *p != ':')
-        p++;
-    oldc = *p;
-    *p++ = 0;
-
-    // ksu types fail like unknown types
-    typdatum = symtab_search(&pol->p_types, scontextp);
-    if (!typdatum || typdatum->attribute)
-        goto out;
-
-    type_is_original = ksu_type_is_original(live_pol, policy_generation, typdatum->value);
-    if (type_is_original <= 0) {
-        rc = -EAGAIN;
-        goto out;
-    }
-
-    ctx->type = typdatum->value;
-
-    rc = mls_context_to_sid(pol, oldc, p, ctx, sidtabp, def_sid);
-    if (rc)
-        goto out;
-
-    /* Check the validity of the new context. */
-    // user, role and original type values are the same in both policies
-    rc = -EINVAL;
-    if (!policydb_context_isvalid(pol, ctx) || !policydb_context_isvalid(live_pol, ctx))
-        goto out;
-    rc = 0;
-out:
-    if (rc)
-        context_destroy(ctx);
-    return rc;
-}
-
-// parse once like security_context_to_sid(), -EAGAIN if the type mark is stale
-static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
-{
-    struct selinux_policy *policy;
-    struct context context;
-    char *scontext2;
-    u32 backup_sid;
-    int rc;
-
-    /* An empty security context is never valid. */
-    if (!scontext_len)
-        return -EINVAL;
-
-    /* Copy the string to allow changes and ensure a NUL terminator */
-    scontext2 = kmemdup_nul(scontext, scontext_len, GFP_KERNEL);
-    if (!scontext2)
-        return -ENOMEM;
-
-    *sid = SECSID_NULL;
-retry:
-    rcu_read_lock();
-    policy = rcu_dereference(selinux_state.policy);
-    rc = backup_string_to_context_struct(&backup_sepolicy->policydb, &policy->policydb, backup_sepolicy->sidtab,
-                                         scontext2, &context, policy->latest_granting, SECSID_NULL);
-    if (rc)
-        goto out_unlock;
-
-    // update backup sidtab first
-    rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &context, &backup_sid);
-    if (!rc)
-        rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
-    context_destroy(&context);
-    if (rc == -ESTALE) {
-        // retry after live policy reload
-        rcu_read_unlock();
-        memcpy(scontext2, scontext, scontext_len);
-        scontext2[scontext_len] = '\0';
-        goto retry;
-    }
-out_unlock:
-    rcu_read_unlock();
-    kfree(scontext2);
+    kfree(str);
     return rc;
 }
 

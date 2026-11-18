@@ -1,15 +1,10 @@
 #include <linux/capability.h>
 #include <linux/cred.h>
-#include <linux/kallsyms.h>
-#include <linux/mm.h>
-#include <linux/ratelimit.h>
-#include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/thread_info.h>
-#include <linux/namei.h>
-#include <linux/susfs.h>
 #include "uapi/supercall.h"
 #include "supercall/internal.h"
 #include "arch.h" // IWYU pragma: keep
@@ -22,12 +17,11 @@
 #include "manager/manager_identity.h"
 #include "selinux/selinux.h"
 #include "infra/file_wrapper.h"
+#include "hook/tp_marker.h"
 #include "policy/app_profile.h"
 #include "sulog/event.h"
 #include "sulog/fd.h"
 #include "supercall/supercall.h"
-#include "infra/symbol_resolver.h"
-#include "preinit/preinit.h"
 
 static int do_grant_root(void __user *arg)
 {
@@ -40,6 +34,7 @@ static int do_grant_root(void __user *arg)
     pr_info("allow root for: %d\n", audit_uid);
     ret = escape_with_root_profile();
     ksu_sulog_emit_grant_root(ret, audit_uid, audit_euid, GFP_KERNEL);
+    ksu_compat_sulog('i');
 
     return ret;
 }
@@ -50,18 +45,20 @@ static int do_get_info(void __user *arg)
 
 #ifdef MODULE
     cmd.flags |= KSU_GET_INFO_FLAG_LKM;
+    if (ksu_bundled) {
+        cmd.flags |= KSU_GET_INFO_FLAG_BUNDLED;
+    }
 #endif
+
+    if (ksuver_override)
+        cmd.version = ksuver_override;
 
     if (is_manager()) {
         cmd.flags |= KSU_GET_INFO_FLAG_MANAGER;
     }
-    // A late load never sees PID 1's selinux_setup, so preinit cannot run.
-    if (ksu_preinit_enabled_param()) {
-        cmd.flags |= KSU_GET_INFO_FLAG_PREINIT;
+    if (ksu_late_loaded) {
+        cmd.flags |= KSU_GET_INFO_FLAG_LATE_LOAD;
     }
-#if KSU_IS_PR_BUILD
-    cmd.flags |= KSU_GET_INFO_FLAG_PR_BUILD;
-#endif
     cmd.features = KSU_FEATURE_MAX;
     cmd.uapi_version = KERNEL_SU_UAPI_VERSION;
 
@@ -79,14 +76,17 @@ static int do_get_info_legacy(void __user *arg)
 
 #ifdef MODULE
     cmd.flags |= KSU_GET_INFO_FLAG_LKM;
+    if (ksu_bundled) {
+        cmd.flags |= KSU_GET_INFO_FLAG_BUNDLED;
+    }
 #endif
 
     if (is_manager()) {
         cmd.flags |= KSU_GET_INFO_FLAG_MANAGER;
     }
-#if KSU_IS_PR_BUILD
-    cmd.flags |= KSU_GET_INFO_FLAG_PR_BUILD;
-#endif
+    if (ksu_late_loaded) {
+        cmd.flags |= KSU_GET_INFO_FLAG_LATE_LOAD;
+    }
     cmd.features = KSU_FEATURE_MAX;
 
     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
@@ -114,8 +114,12 @@ static int do_report_event(void __user *arg)
         services_started = false;
         if (!post_fs_data_lock) {
             post_fs_data_lock = true;
-            pr_info("post-fs-data triggered\n");
-            on_post_fs_data();
+            if (ksu_late_loaded) {
+                pr_info("post-fs-data skipped (late load)\n");
+            } else {
+                pr_info("post-fs-data triggered\n");
+                on_post_fs_data();
+            }
         }
         break;
     }
@@ -123,9 +127,12 @@ static int do_report_event(void __user *arg)
         static bool boot_complete_lock = false;
         if (!boot_complete_lock) {
             boot_complete_lock = true;
-            pr_info("boot_complete triggered\n");
-            on_boot_completed();
-            susfs_start_sdcard_monitor_fn();
+            if (ksu_late_loaded) {
+                pr_info("boot_complete skipped (late load)\n");
+            } else {
+                pr_info("boot_complete triggered\n");
+                on_boot_completed();
+            }
         }
         break;
     }
@@ -379,6 +386,7 @@ static int do_set_app_profile(void __user *arg)
     ret = ksu_set_app_profile(&cmd.profile);
     if (!ret) {
         ksu_persistent_allow_list();
+        ksu_mark_running_process();
     }
     return ret;
 }
@@ -461,32 +469,49 @@ static int do_manage_mark(void __user *arg)
     }
 
     switch (cmd.operation) {
-        case KSU_MARK_GET: {
-            if (susfs_is_current_proc_no_su()) {
-                ret = 0; // SYSCALL_TRACEPOINT is NOT flagged
-            } else {
-                ret = 1; // SYSCALL_TRACEPOINT is flagged
+    case KSU_MARK_GET: {
+        // Get task mark status
+        ret = ksu_get_task_mark(cmd.pid);
+        if (ret < 0) {
+            pr_err("manage_mark: get failed for pid %d: %d\n", cmd.pid, ret);
+            return ret;
+        }
+        cmd.result = (u32)ret;
+        break;
+    }
+    case KSU_MARK_MARK: {
+        if (cmd.pid == 0) {
+            ksu_mark_all_process();
+        } else {
+            ret = ksu_set_task_mark(cmd.pid, true);
+            if (ret < 0) {
+                pr_err("manage_mark: set_mark failed for pid %d: %d\n", cmd.pid, ret);
+                return ret;
             }
-            cmd.result = (u32)ret;
-            break;
         }
-        case KSU_MARK_MARK: {
-            if (cmd.pid != 0)
+        break;
+    }
+    case KSU_MARK_UNMARK: {
+        if (cmd.pid == 0) {
+            ksu_unmark_all_process();
+        } else {
+            ret = ksu_set_task_mark(cmd.pid, false);
+            if (ret < 0) {
+                pr_err("manage_mark: set_unmark failed for pid %d: %d\n", cmd.pid, ret);
                 return ret;
-            break;
+            }
         }
-        case KSU_MARK_UNMARK: {
-            if (cmd.pid != 0)
-                return ret;
-            break;
-        }
-        case KSU_MARK_REFRESH: {
-            break;
-        }
-        default: {
-            pr_err("manage_mark: invalid operation %u\n", cmd.operation);
-            return -EINVAL;
-        }
+        break;
+    }
+    case KSU_MARK_REFRESH: {
+        ksu_mark_running_process();
+        pr_info("manage_mark: refreshed running processes\n");
+        break;
+    }
+    default: {
+        pr_err("manage_mark: invalid operation %u\n", cmd.operation);
+        return -EINVAL;
+    }
     }
     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
         pr_err("manage_mark: copy_to_user failed\n");
@@ -494,92 +519,6 @@ static int do_manage_mark(void __user *arg)
     }
 
     return 0;
-}
-
-int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
-{
-    if (magic1 != KSU_INSTALL_MAGIC1) {
-        return -EINVAL; 
-    }
-
-    // If magic2 is susfs and current process is root
-    if (magic2 == SUSFS_MAGIC && current_uid().val == 0) {
-        switch(cmd) {
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-            case CMD_SUSFS_ADD_SUS_PATH:
-                susfs_add_sus_path(arg);
-                return 0;
-            case CMD_SUSFS_ADD_SUS_PATH_LOOP:
-                susfs_add_sus_path_loop(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-            case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
-                susfs_set_hide_sus_mnts_for_non_su_procs(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-            case CMD_SUSFS_ADD_SUS_KSTAT:
-                susfs_add_sus_kstat(arg);
-                return 0;
-            case CMD_SUSFS_UPDATE_SUS_KSTAT:
-                susfs_update_sus_kstat(arg);
-                return 0;
-            case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
-                susfs_add_sus_kstat(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-            case CMD_SUSFS_SET_UNAME:
-                susfs_set_uname(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
-            case CMD_SUSFS_ENABLE_LOG:
-                susfs_enable_log(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
-#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-            case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG:
-                susfs_set_cmdline_or_bootconfig(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-            case CMD_SUSFS_ADD_OPEN_REDIRECT:
-                susfs_add_open_redirect(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-            case CMD_SUSFS_ADD_SUS_MAP:
-                susfs_add_sus_map(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-            case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
-                susfs_set_priority_uid_filter(arg);
-                return 0;
-#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-            case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
-                susfs_set_avc_log_spoofing(arg);
-                return 0;
-            case CMD_SUSFS_SHOW_ENABLED_FEATURES:
-                susfs_get_enabled_features(arg);
-                return 0;
-            case CMD_SUSFS_SHOW_VARIANT:
-                susfs_show_variant(arg);
-                return 0;
-            case CMD_SUSFS_SHOW_VERSION:
-                susfs_show_version(arg);
-                return 0;
-            default:
-                return -EINVAL;
-        }
-    }
-
-    if (magic2 == KSU_INSTALL_MAGIC2)
-        return ksu_supercall_reboot_handler(arg);
-
-    return -EINVAL;
 }
 
 static int do_nuke_ext4_sysfs(void __user *arg)
@@ -707,12 +646,97 @@ static int add_try_umount(void __user *arg)
         return 0;
     }
 
+    // this way userspace can deduce the memory it has to prepare.
+    case KSU_UMOUNT_GETSIZE: {
+        // check for pointer first
+        if (!cmd.arg)
+            return -EFAULT;
+
+        size_t total_size = 0; // size of list in bytes
+
+        down_read(&mount_list_lock);
+        list_for_each_entry(entry, &mount_list, list) {
+            total_size = total_size + strlen(entry->umountable) + 1; // + 1 for \0
+        }
+        up_read(&mount_list_lock);
+
+        // debug
+        // pr_info("cmd_add_try_umount: total_size: %zu\n", total_size);
+
+        if (copy_to_user((size_t __user *)cmd.arg, &total_size, sizeof(total_size)))
+            return -EFAULT;
+
+        return 0;
+    }
+
+    // WARNING! this is straight up pointerwalking.
+    // this way we dont need to redefine the ioctl defs.
+    // this also avoids us needing to kmalloc
+    // userspace have to send pointer to memory (malloc/alloca) or pointer to a VLA.
+    case KSU_UMOUNT_GETLIST: {
+        // check for pointer first
+        if (!cmd.arg)
+            return -EFAULT;
+
+        char *user_buf = (char *)cmd.arg;
+
+        down_read(&mount_list_lock);
+        list_for_each_entry(entry, &mount_list, list) {
+
+            //debug
+            //pr_info("cmd_add_try_umount: entry: %s\n", entry->umountable);
+
+            if (copy_to_user((char __user *)user_buf, entry->umountable, strlen(entry->umountable) + 1 )) {
+                up_read(&mount_list_lock);
+                return -EFAULT;
+            }
+
+            // walk it! +1 for null terminator
+            user_buf = user_buf + strlen(entry->umountable) + 1;
+        }
+        up_read(&mount_list_lock);
+
+        return 0;
+    }
+
     default: {
         pr_err("cmd_add_try_umount: invalid operation %u\n", cmd.mode);
         return -EINVAL;
     }
 
     } // switch(cmd.mode)
+
+    return 0;
+}
+
+static int do_get_hook_mode(void __user *arg)
+{
+    struct ksu_get_hook_mode_cmd cmd = {0};
+
+#ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+    strscpy(cmd.mode, "Tracepoint", sizeof(cmd.mode));
+#else
+    strscpy(cmd.mode, "Kprobes", sizeof(cmd.mode));
+#endif
+
+    if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+        pr_err("get_hook_mode: copy_to_user failed\n");
+        return -EFAULT;
+    }
+
+    return 0;
+}
+
+static int do_get_version_tag(void __user *arg)
+{
+    struct ksu_get_version_tag_cmd cmd = {0};
+
+    strscpy(cmd.tag, KERNEL_SU_VERSION_TAG, sizeof(cmd.tag));
+
+    if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+        pr_err("get_version_tag: copy_to_user failed\n");
+        return -EFAULT;
+    }
 
     return 0;
 }
@@ -773,93 +797,14 @@ static int do_disable_escape_to_root(void __user *arg)
     return 0;
 }
 
-/*
- * Resolve symbols of the running kernel image, exported or not, matching
- * them like ksuinit's /proc/kallsyms walk. Userspace uses this to bind a
- * module's undefined symbols before init_module, so the kernel never parses
- * the module ELF itself.
- */
-static int do_lookup_symbols(void __user *arg)
-{
-    struct ksu_lookup_symbols_cmd cmd;
-    const u64 __user *unames;
-    u64 __user *uaddrs;
-    char **names;
-    unsigned long *addrs;
-    int ret = 0;
-    u32 i;
-
-    if (copy_from_user(&cmd, arg, sizeof(cmd)))
-        return -EFAULT;
-
-    if (cmd.flags) {
-        pr_err("lookup_symbols: unsupported flags 0x%x\n", cmd.flags);
-        return -EINVAL;
-    }
-    if (!cmd.count || cmd.count > KSU_LOOKUP_SYMBOLS_MAX)
-        return -EINVAL;
-
-    names = kvcalloc(cmd.count, sizeof(*names), GFP_KERNEL);
-    addrs = kvcalloc(cmd.count, sizeof(*addrs), GFP_KERNEL);
-    if (!names || !addrs) {
-        ret = -ENOMEM;
-        goto out;
-    }
-
-    unames = (const u64 __user *)(uintptr_t)cmd.names;
-    uaddrs = (u64 __user *)(uintptr_t)cmd.addrs;
-    for (i = 0; i < cmd.count; i++) {
-        u64 uname;
-        char *name;
-
-        if (get_user(uname, unames + i)) {
-            ret = -EFAULT;
-            goto out;
-        }
-        name = strndup_user((const char __user *)(uintptr_t)uname, KSYM_NAME_LEN);
-        if (IS_ERR(name)) {
-            // An overlong name cannot be a kernel symbol: report it missing.
-            if (PTR_ERR(name) == -EINVAL)
-                continue;
-            ret = PTR_ERR(name);
-            goto out;
-        }
-        if (!*name) {
-            kfree(name);
-            continue;
-        }
-        names[i] = name;
-    }
-
-    ret = ksu_lookup_kernel_symbols((const char *const *)names, addrs, cmd.count);
-    if (ret < 0)
-        goto out;
-
-    for (i = 0; i < cmd.count; i++) {
-        if (put_user((u64)addrs[i], uaddrs + i)) {
-            ret = -EFAULT;
-            goto out;
-        }
-    }
-
-out:
-    if (names) {
-        for (i = 0; i < cmd.count; i++)
-            kfree(names[i]);
-    }
-    kvfree(names);
-    kvfree(addrs);
-    return ret;
-}
-
 // IOCTL handlers mapping table
 // clang-format off
 static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
-    { 
+    {
         .cmd = KSU_IOCTL_GRANT_ROOT,
         .name = "GRANT_ROOT",
         .handler = do_grant_root,
-        .perm_check = allowed_for_su 
+        .perm_check = allowed_for_su
     },
     {
         .cmd = KSU_IOCTL_GET_INFO,
@@ -937,13 +882,13 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .cmd = KSU_IOCTL_GET_APP_PROFILE,
         .name = "GET_APP_PROFILE",
         .handler = do_get_app_profile,
-        .perm_check = only_manager
+        .perm_check = manager_or_root
     },
     {
         .cmd = KSU_IOCTL_SET_APP_PROFILE,
         .name = "SET_APP_PROFILE",
         .handler = do_set_app_profile,
-        .perm_check = only_manager
+        .perm_check = manager_or_root
     },
     {
         .cmd = KSU_IOCTL_GET_FEATURE,
@@ -994,18 +939,24 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .handler = do_get_sulog_fd,
         .perm_check = only_root
     },
-    {
-        .cmd = KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT,
-        .name = "DISABLE_ESCAPE_TO_ROOT",
-        .handler = do_disable_escape_to_root,
+    { 
+        .cmd = KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT, 
+        .name = "DISABLE_ESCAPE_TO_ROOT", 
+        .handler = do_disable_escape_to_root, 
         .perm_check = only_root,
         .allow_su_session = true
     },
     {
-        .cmd = KSU_IOCTL_LOOKUP_SYMBOLS,
-        .name = "LOOKUP_SYMBOLS",
-        .handler = do_lookup_symbols,
-        .perm_check = only_root
+        .cmd = KSU_IOCTL_GET_HOOK_MODE,
+        .name = "GET_HOOK_MODE",
+        .handler = do_get_hook_mode,
+        .perm_check = manager_or_root
+    },
+    {
+        .cmd = KSU_IOCTL_GET_VERSION_TAG,
+        .name = "GET_VERSION_TAG",
+        .handler = do_get_version_tag,
+        .perm_check = manager_or_root
     },
     {
         .cmd = 0,
@@ -1021,7 +972,7 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void 
     int i;
 
 #ifdef CONFIG_KSU_DEBUG
-    pr_info_ratelimited("ksu ioctl: cmd=0x%x from uid=%d\n", cmd, current_uid().val);
+    pr_info("ksu ioctl: cmd=0x%x from uid=%d\n", cmd, current_uid().val);
 #endif
 
     for (i = 0; ksu_ioctl_handlers[i].handler; i++) {
@@ -1029,7 +980,7 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void 
             // Check permission first
             if (ksu_ioctl_handlers[i].perm_check && !ksu_ioctl_handlers[i].perm_check() &&
                 !(ksu_ioctl_handlers[i].allow_su_session && ksu_is_su_session_fd(filp))) {
-                pr_warn_ratelimited("ksu ioctl: permission denied for cmd=0x%x uid=%d\n", cmd, current_uid().val);
+                pr_warn("ksu ioctl: permission denied for cmd=0x%x uid=%d\n", cmd, current_uid().val);
                 return -EPERM;
             }
             // Execute handler
@@ -1037,7 +988,7 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void 
         }
     }
 
-    pr_warn_ratelimited("ksu ioctl: unsupported command 0x%x\n", cmd);
+    pr_warn("ksu ioctl: unsupported command 0x%x\n", cmd);
     return -ENOTTY;
 }
 
